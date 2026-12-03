@@ -2428,7 +2428,20 @@
       inv.numberSource = saved && saved.xeroNumber ? 'saved' : 'suggested';
       if (saved && saved.xeroNumber) inv.meta.number = saved.xeroNumber;
     }
+    // mileage switched off for this invoice (saved with its header): no vehicle line, nothing on the schedule or PDF
+    if (inv.meta.noVeh) inv.lines = inv.lines.filter(l => l.kind !== 'vehicle');
     inv.result = null;
+  }
+  // Leave mileage off (or put it back on) the open invoice; remembered per invoice
+  function setNoVehicle(off) {
+    const inv = state.inv;
+    if (off) inv.meta.noVeh = true; else delete inv.meta.noVeh;
+    state.settings.invMeta = state.settings.invMeta || {};
+    const keep = Object.assign({}, state.settings.invMeta[invKey(inv)]);
+    if (off) keep.noVeh = true; else delete keep.noVeh;
+    if (Object.keys(keep).length) state.settings.invMeta[invKey(inv)] = keep; else delete state.settings.invMeta[invKey(inv)];
+    saveSettings();
+    if (off) inv.lines = inv.lines.filter(l => l.kind !== 'vehicle'); else rebuildInvoice(false);
   }
 
 
@@ -2535,7 +2548,8 @@
     const m = inv.meta;
     const multiProj = new Set(inv.days.map(x => x.project)).size > 1;
     const workDays = inv.days.filter(x => x.hours);
-    const kmDays = inv.days.filter(x => x.kms);
+    const kmAll = inv.days.filter(x => x.kms);
+    const kmDays = m.noVeh ? [] : kmAll;
     const labour = timeLines.concat(allocLines).reduce((a, l) => a + l.amount, 0);
     const vehicle = comp.lines.filter(l => l.kind === 'vehicle').reduce((a, l) => a + l.amount, 0);
     const other = comp.lines.filter(l => l.kind === 'manual' || l.kind === 'other').reduce((a, l) => a + l.amount, 0);
@@ -2565,6 +2579,7 @@
             </div>
             ${showSF ? `<label class="checklist" style="display:flex;gap:8px;align-items:flex-start;font-size:.9rem"><input type="checkbox" id="iSF" ${inv.sf ? 'checked' : ''} style="margin-top:4px"> <span>Sports field schedule<br><span class="muted" style="font-size:.8rem">Split hours into Visits, P27, Reporting-Admin and Technical Support</span></span></label>` : ''}
             ${showLand ? `<label class="checklist" style="display:flex;gap:8px;align-items:flex-start;font-size:.9rem"><input type="checkbox" id="iLand" ${inv.land ? 'checked' : ''} style="margin-top:4px"> <span>Landscaping schedule<br><span class="muted" style="font-size:.8rem">Labour from the timesheet plus this client's materials</span></span></label>` : ''}
+            ${kmAll.length ? `<label class="checklist" style="display:flex;gap:8px;align-items:flex-start;font-size:.9rem"><input type="checkbox" id="iVeh" ${m.noVeh ? '' : 'checked'} style="margin-top:4px"> <span>Charge mileage<br><span class="muted" style="font-size:.8rem">${m.noVeh ? `Left off the schedule, PDF and invoice (${kmAll.reduce((a, x) => a + x.kms, 0)} km, ${money(kmAll.reduce((a, x) => a + x.kmAmt, 0))})` : 'Untick to leave mileage off the schedule, PDF and invoice'}</span></span></label>` : ''}
             ${unbilled.length ? `<div class="callout">No billing set up for ${esc(inv.client)} (${unbilled.map(esc).join(', ')}), so the contact shows as "${esc(inv.client)}". If this client was merged or renamed, reload the page; if it still shows, run the merge on the Setup page again.</div>` : ''}
             ${billingFor(inv.client, projList[0]?.[0]).check ? `<div class="callout">Check who this project is billed to on the Setup page.</div>` : ''}
           </div>
@@ -2763,7 +2778,7 @@ ${inv.sf ? sfTableHTML(workDays) : (inv.land && !workDays.length) ? '' : `${inv.
     $$('[data-rate]', el).forEach(t => t.onchange = () => { const l = inv.lines[+t.dataset.rate]; const v = parseFloat(t.value); l.manualRate = isFinite(v) && v > 0 ? v : null; rerender(); });
     $$('[data-qty]', el).forEach(t => t.onchange = () => { inv.lines[+t.dataset.qty].quantity0 = t.value; rerender(); });
     $$('[data-unit]', el).forEach(t => t.onchange = () => { inv.lines[+t.dataset.unit].unitAmount0 = t.value; rerender(); });
-    $$('[data-del]', el).forEach(b => b.onclick = () => { const i = +b.dataset.del; const l = inv.lines[i]; if (l.kind === 'other') inv.otherOff[l.itemId] = true; if (l.otherHead) inv.otherHeadOff = true; inv.lines.splice(i, 1); for (const k in inv.assign) if (inv.assign[k] === l.id) delete inv.assign[k]; rerender(); });
+    $$('[data-del]', el).forEach(b => b.onclick = () => { const i = +b.dataset.del; const l = inv.lines[i]; if (l.kind === 'other') inv.otherOff[l.itemId] = true; if (l.otherHead) inv.otherHeadOff = true; if (l.kind === 'vehicle') { setNoVehicle(true); rerender(); return; } inv.lines.splice(i, 1); for (const k in inv.assign) if (inv.assign[k] === l.id) delete inv.assign[k]; rerender(); });
     $$('[data-add]', el).forEach(b => b.onclick = () => {
       const id = Math.max(0, ...inv.lines.map(l => l.id)) + 1; const kind = b.dataset.add;
       const first = workDays[0], last = workDays[workDays.length - 1];
@@ -2774,6 +2789,7 @@ ${inv.sf ? sfTableHTML(workDays) : (inv.land && !workDays.length) ? '' : `${inv.
       rerender();
       if (kind === 'time') toast('New time line added. Use the Invoice line column in the schedule to move days onto it.', 4500);
     });
+    if ($('#iVeh')) $('#iVeh').onchange = e => { setNoVehicle(!e.target.checked); const y = window.scrollY; rerender(); window.scrollTo({ top: y }); toast(e.target.checked ? 'Mileage back on this invoice' : 'Mileage left off this invoice'); };
     $('#resetLines').onclick = () => { rebuildInvoice(false); rerender(); };
     $('#pdfBtn').onclick = () => downloadPDF();
     $('#pdfOpenBtn').onclick = () => openPDF();
@@ -2864,7 +2880,7 @@ ${inv.sf ? sfTableHTML(workDays) : (inv.land && !workDays.length) ? '' : `${inv.
     }
     const W = doc.internal.pageSize.getWidth(), M = 14;
     const green = [44, 106, 68], ink = [27, 36, 30], grey = [93, 106, 97], line = [217, 224, 215];
-    const workDays = inv.days.filter(x => x.hours), kmDays = inv.days.filter(x => x.kms);
+    const workDays = inv.days.filter(x => x.hours), kmDays = inv.meta.noVeh ? [] : inv.days.filter(x => x.kms);
     const multiProj = new Set(inv.days.map(x => x.project)).size > 1;
     const projTitle = (inv.projects.length ? inv.projects : [...new Set(workDays.map(x => x.project))]).map(projectLabel).join(', ');
     const n = v => (+v || 0), h = v => n(v) ? hrs(n(v)) : '';
