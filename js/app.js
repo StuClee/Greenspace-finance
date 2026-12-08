@@ -925,6 +925,8 @@
 
       <div class="panel" id="cfPanel"></div>
 
+      <div class="panel" id="ctPanel"></div>
+
       <div class="grid-2">
         <div class="panel">
           <div class="panel-head"><h2>Cumulative revenue</h2>
@@ -975,7 +977,315 @@
     if ($('#payRetry')) $('#payRetry').onclick = () => { state.perf.payroll.error = null; route(); };
     drawPerfCharts(M, X);
     renderCashflow($('#cfPanel', el));
+    renderContracts($('#ctPanel', el));
   }
+  // ======================================================================
+  // CONTRACT TRACKER (Performance page)
+  // Each contract (a purchase order or offer of service) has a value; claims are the Xero sales invoices to that
+  // customer carrying the contract's PO or reference, split by the kind of line on the invoice. Credits are Xero
+  // credit notes applied to those invoices plus any credit entered here. Work on the timesheet that is not yet on a
+  // Xero invoice is shown separately. All excl GST. Kept in settings.contracts.
+  // ======================================================================
+  const CT_SEED = [
+    { id: 'ac-sf', name: 'AC SF: Sports Delivery Contract Support', contact: 'Auckland Council', refs: '6500136549', term: 'annual', start: '2026-07-01', end: '', value: 119400, hours: 780, km: 3000, variations: [], credits: [],
+      note: 'Offer of service: 780 hours at $150 (about 65 a month) plus 3,000 km at $0.80. Contract year taken as 1 July to 30 June.' },
+    { id: 'ac-tender', name: 'AC Tender: P27 Sports Field Tender Evaluation', contact: 'Auckland Council', refs: '6500168661', term: 'fixed', start: '2026-07-01', end: '', value: 8250, hours: 94.25, km: 0,
+      variations: [{ label: 'Offer of service, Oct to Dec 2026 (39.25 hours)', amount: 5887.5 }], credits: [],
+      note: 'Offer of service P27 price evaluation: 55 hours at $150, then the Oct to Dec 2026 offer. Add any other approved offer as a variation.' },
+    { id: 'ac-riverhead', name: 'AC Riverhead War Memorial: Sports Field Renewal', contact: 'Auckland Council', refs: '3000435011', term: 'fixed', start: '2026-09-01', end: '', value: 3436, hours: 0, km: 0,
+      variations: [{ label: 'Variation: Oct to Nov visits, grow-in, soil testing, project report', amount: 2890 }], credits: [],
+      note: 'From Fee Proposal.xlsx: September site visits and soil testing $3,436, variation $2,890. Soil testing ($349) is in both figures.' }
+  ];
+  const CT_CATS = ['Site visits', 'Admin and meetings', 'Technical support', 'P27', 'Manurewa LB', 'Consulting services', 'Reports', 'Soil testing', 'Vehicle', 'Parking and tolls', 'Disbursements'];
+  // Which column an invoice line belongs in, from its wording
+  function claimCategory(desc) {
+    const d = String(desc || '').trim();
+    if (/^(vehicle|mileage)\b|^travel\b/i.test(d)) return 'Vehicle';
+    if (/parking|car ?park|\btolls?\b/i.test(d)) return 'Parking and tolls';
+    if (/soil test/i.test(d)) return 'Soil testing';
+    if (/subscription|monday\.?com|mondat\.com|printing|disbursement/i.test(d)) return 'Disbursements';
+    if (/^p27\b/i.test(d)) return 'P27';
+    if (/manurewa/i.test(d)) return 'Manurewa LB';
+    if (/^(sports? ?fields? ?|site ?|field ?)visits?\b|^site visits?/i.test(d)) return 'Site visits';
+    if (/^(admin|administration|contract a(d)?min)\b|^emails?\s*\//i.test(d)) return 'Admin and meetings';
+    if (/technical support|^general technical/i.test(d)) return 'Technical support';
+    if (/\breport\b/i.test(d) && !/consult/i.test(d)) return 'Reports';
+    return 'Consulting services';
+  }
+  const ctNonTime = new Set(['Vehicle', 'Parking and tolls', 'Soil testing', 'Disbursements']);
+  function contractsList() {
+    if (!Array.isArray(state.settings.contracts)) state.settings.contracts = clone(CT_SEED);
+    return state.settings.contracts;
+  }
+  const ctUI = () => (state.perf.ct = state.perf.ct || { open: {}, edit: null, year: {}, data: null, loading: false, error: null, from: null });
+  const ctRefs = c => String(c.refs || '').split(/[,;]/).map(normRef).filter(Boolean);
+  const ctShift = (s, k) => { const [y, m, d] = s.split('-').map(Number); const mk = `${y + k}-${C.pad(m)}`; const last = +C.monthEnd(mk).slice(8); return `${mk}-${C.pad(Math.min(d, last))}`; };
+  const ctValue = c => (+c.value || 0) + (c.variations || []).reduce((a, v) => a + (+v.amount || 0), 0);
+  // The period being tracked: the whole contract, or one contract year of an annual one
+  function ctPeriod(c, pick) {
+    const t = nzToday(), start = /^\d{4}-\d{2}-\d{2}$/.test(c.start || '') ? c.start : t;
+    if (c.term !== 'annual') { const end = c.end || ''; return { start, end, to: end && end < t ? end : t, n: 0, count: 1 }; }
+    let cur = 0; while (ctShift(start, cur + 1) <= t && cur < 30) cur++;
+    const n = Math.min(cur, Math.max(0, pick == null ? cur : +pick));
+    const s = ctShift(start, n), e = C.addDays(ctShift(start, n + 1), -1);
+    return { start: s, end: e, to: e < t ? e : t, n, count: cur + 1, annual: true };
+  }
+  const ctDays = (a, b) => Math.round((C.parseISO(b) - C.parseISO(a)) / 864e5) + 1;
+  const ctEarliest = () => contractsList().map(c => c.start).filter(s => /^\d{4}-\d{2}-\d{2}$/.test(s || '')).sort()[0] || C.addDays(nzToday(), -365);
+
+  async function loadContracts() {
+    const U = ctUI(), from = ctEarliest();
+    U.loading = true; U.error = null;
+    try {
+      const r = await fetch('/api/xero-contracts?from=' + from, { headers: { accept: 'application/json' } });
+      const ct = r.headers.get('content-type') || '';
+      if (!ct.includes('json')) throw new Error('The contract tracker reads from Xero, which works once the app runs on Netlify with the new xero-contracts file uploaded.');
+      const j = await r.json();
+      if (!r.ok || j.error) throw new Error(j.error || 'Xero request failed (' + r.status + ')');
+      U.data = j; U.from = from;
+    } catch (e) { U.error = e; U.data = null; }
+    U.loading = false;
+    const box = $('#ctPanel'); if (box && state.view === 'performance') renderContracts(box);
+  }
+
+  // Everything shown for one contract
+  function ctModel(c, J, pick) {
+    const P = ctPeriod(c, pick), refs = ctRefs(c);
+    const cid = (state.settings.contacts || {})[c.contact], name = normName(c.contact);
+    const mine = d => ((cid && d.contactId === cid) || normName(d.contactName) === name) && (!refs.length || refs.includes(normRef(d.reference)));
+    const inPeriod = date => date >= P.start && (!P.end || date <= P.end);
+    const rows = [], cats = {};
+    let hours = 0, km = 0;
+    for (const i of (J.invoices || [])) {
+      if (!mine(i) || !inPeriod(i.date)) continue;
+      const by = {};
+      const lines = i.lines && i.lines.length ? i.lines : [{ d: i.heading || '', q: 0, u: 0, a: i.subTotal }];
+      for (const l of lines) {
+        const k = claimCategory(l.d);
+        by[k] = C.round2((by[k] || 0) + l.a); cats[k] = C.round2((cats[k] || 0) + l.a);
+        if (k === 'Vehicle') km += l.q || 0;
+        else if (!ctNonTime.has(k) && l.u >= 40 && l.u <= 400) hours += l.q || 0;
+      }
+      rows.push({ kind: 'inv', id: i.id, date: i.date, number: i.number, status: i.status, heading: i.heading, by, total: C.round2(lines.reduce((a, l) => a + l.a, 0)), credit: i.credited || 0, creditNote: i.credited ? 'Xero credit note' : '' });
+    }
+    // Xero credit notes for this contract that are not yet applied to an invoice
+    for (const n of (J.creditNotes || [])) {
+      if (!mine(n) || !inPeriod(n.date) || !(n.remaining > 0)) continue;
+      rows.push({ kind: 'credit', date: n.date, number: n.number, status: 'Credit note', by: {}, total: 0, credit: n.remaining, creditNote: 'Not yet applied to an invoice' });
+    }
+    // Credits entered here: against a claim when its invoice number is given, otherwise on their own row
+    for (const k of (c.credits || [])) {
+      if (k.date && !inPeriod(k.date)) continue;
+      const amt = +k.amount || 0; if (!amt) continue;
+      const hit = k.invoice && rows.find(r => r.kind === 'inv' && r.number === k.invoice);
+      if (hit) { hit.credit = C.round2(hit.credit + amt); hit.creditNote = [hit.creditNote, k.label || 'Credit entered here'].filter(Boolean).join('; '); hit.manual = (hit.manual || []).concat(k.id); }
+      else rows.push({ kind: 'credit', date: k.date || P.to, number: k.invoice || '', status: 'Credit', by: {}, total: 0, credit: amt, creditNote: k.label || 'Credit entered here', manualId: k.id });
+    }
+    rows.sort((a, b) => a.date.localeCompare(b.date) || String(a.number).localeCompare(String(b.number)));
+    // Timesheet work for this contract that is not on a Xero invoice yet
+    const wip = [];
+    const first = C.monthKey(P.start > (state.settings.fromDate || '2026-09-01') ? P.start : (state.settings.fromDate || '2026-09-01'));
+    for (let mk = first; mk <= C.monthKey(P.to); mk = C.monthKey(C.addDays(C.monthEnd(mk), 1))) {
+      for (const gx of invoiceGroups(mk)) {
+        if (normName(gx.contact) !== name || (refs.length && !refs.includes(normRef(gx.reference)))) continue;
+        if (gx.last < P.start || (P.end && gx.first > P.end)) continue;
+        if (isInvoiced(mk, gx.client, gx.projects)) continue;
+        if (rows.some(r => r.kind === 'inv' && r.date >= gx.last)) continue;
+        wip.push({ mk, amount: C.round2(gx.amount + gx.kmAmt), hours: gx.hours, kms: gx.kms });
+      }
+    }
+    const sum = (xs, f) => C.round2(xs.reduce((a, x) => a + f(x), 0));
+    const claimed = sum(rows, r => r.total), credits = sum(rows, r => r.credit), net = C.round2(claimed - credits);
+    const wipTot = sum(wip, w => w.amount), value = ctValue(c);
+    const used = value ? (net + wipTot) / value : null;
+    const elapsed = P.annual ? Math.min(1, ctDays(P.start, P.to) / ctDays(P.start, P.end)) : (P.end ? Math.min(1, ctDays(P.start, P.to) / Math.max(1, ctDays(P.start, P.end))) : null);
+    return { c, P, rows, cats: CT_CATS.filter(k => cats[k]), catTot: cats, claimed, credits, net, wip, wipTot, value, remaining: C.round2(value - net - wipTot), used, elapsed,
+      hours: hours + sum(wip, w => w.hours || 0), km: km + sum(wip, w => w.kms || 0), drafts: rows.filter(r => r.kind === 'inv' && (r.status === 'DRAFT' || r.status === 'SUBMITTED')).length };
+  }
+
+  const ctStatus = s => s === 'PAID' ? '<span class="chip ok">Paid</span>' : s === 'AUTHORISED' ? '<span class="chip">Awaiting payment</span>' : s === 'DRAFT' ? '<span class="chip warn">Draft</span>' : s === 'SUBMITTED' ? '<span class="chip warn">Awaiting approval</span>' : `<span class="chip">${esc(s || '')}</span>`;
+  const ctPeriodTxt = P => `${shortDate(P.start)} to ${P.end ? shortDate(P.end) : 'today'}`;
+  const ctDash = '<span class="muted">-</span>';
+  const ctAmt = n => n ? money(n) : ctDash;
+
+  function ctDetailHTML(M) {
+    const { c, P, rows, cats } = M, U = ctUI();
+    const span = cats.length + 6;
+    const body = rows.map(r => r.kind === 'inv' ? `<tr>
+        <td>${C.fmtDateNZ(r.date)}</td><td title="${esc(r.heading || '')}">${esc(r.number)}</td><td>${ctStatus(r.status)}</td>
+        ${cats.map(k => `<td class="num">${ctAmt(r.by[k])}</td>`).join('')}
+        <td class="num"><strong>${money(r.total)}</strong></td>
+        <td class="num" title="${esc(r.creditNote || '')}">${r.credit ? '-' + money(r.credit) : ctDash}</td>
+        <td class="num">${money(r.total - r.credit)}</td></tr>`
+      : `<tr><td>${C.fmtDateNZ(r.date)}</td><td>${esc(r.number || '')}</td><td><span class="chip warn">${esc(r.status)}</span></td>
+        <td colspan="${cats.length + 1}" class="muted">${esc(r.creditNote || '')}</td>
+        <td class="num">-${money(r.credit)}${r.manualId ? ` <button class="btn btn-small btn-quiet" data-ct-delcredit="${esc(c.id)}|${esc(r.manualId)}" title="Remove this credit">x</button>` : ''}</td>
+        <td class="num">-${money(r.credit)}</td></tr>`).join('');
+    const manual = (c.credits || []).filter(k => k.invoice && rows.some(r => (r.manual || []).includes(k.id)));
+    const invOpts = rows.filter(r => r.kind === 'inv').map(r => `<option value="${esc(r.number)}">${esc(r.number)} (${C.fmtDateNZ(r.date)})</option>`).join('');
+    const facts = [];
+    if (+c.hours) facts.push(`<span class="chip ${M.hours > c.hours ? 'bad' : ''}">${hrs(M.hours)} of ${hrs(+c.hours)} hours</span>`);
+    else if (M.hours) facts.push(`<span class="chip">${hrs(M.hours)} hours claimed</span>`);
+    if (+c.km) facts.push(`<span class="chip ${M.km > c.km ? 'bad' : ''}">${Math.round(M.km).toLocaleString('en-NZ')} of ${(+c.km).toLocaleString('en-NZ')} km</span>`);
+    if (P.annual && M.elapsed != null) facts.push(`<span class="chip">${pctTxt(M.elapsed, 0)} of the contract year gone, ${pctTxt(M.used, 0)} of the value used</span>`);
+    if (M.drafts) facts.push(`<span class="chip warn">${M.drafts} draft invoice${M.drafts === 1 ? '' : 's'} counted</span>`);
+    const yearSel = P.annual && P.count > 1 ? `<label class="field" style="min-width:210px"><span>Contract year</span><select data-ct-year="${esc(c.id)}">${Array.from({ length: P.count }, (_, k) => { const q = ctPeriod(c, k); return `<option value="${k}" ${k === P.n ? 'selected' : ''}>${ctPeriodTxt(q)}</option>`; }).join('')}</select></label>` : '';
+    const position = `<table style="max-width:520px"><tbody>
+        <tr><td>Contract value${P.annual ? ' (a year)' : ''}</td><td class="num">${money(+c.value || 0)}</td></tr>
+        ${(c.variations || []).map(v => `<tr><td>${esc(v.label || 'Variation')}</td><td class="num">${money(+v.amount || 0)}</td></tr>`).join('')}
+        ${(c.variations || []).length ? `<tr><td><strong>Approved total</strong></td><td class="num"><strong>${money(M.value)}</strong></td></tr>` : ''}
+        <tr><td>Claimed to date${M.credits ? ', less credits' : ''}</td><td class="num">${money(M.net)}</td></tr>
+        ${M.wip.map(w => `<tr><td>${esc(C.monthLabel(w.mk))} work not yet invoiced <span class="note">(timesheet${w.hours ? `, ${hrs(w.hours)} hours` : ''})</span></td><td class="num">${money(w.amount)}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td>${M.remaining < 0 ? 'Over the approved value by' : 'Remaining'}</td><td class="num" style="${M.remaining < 0 ? 'color:var(--bad)' : ''}">${money(Math.abs(M.remaining))}</td></tr></tfoot></table>`;
+    return `<div class="ct-detail" style="display:grid;gap:12px;padding:12px 0 4px;border-top:1px solid var(--line)">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;justify-content:space-between">
+        <div><h3 style="margin:0">${esc(c.name)}</h3><div class="note">${esc(c.contact)} · ${c.refs ? 'PO / reference ' + esc(c.refs) : 'all invoices to this customer'} · ${ctPeriodTxt(P)}</div></div>
+        <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap">${yearSel}<button class="btn btn-small btn-quiet" data-ct-edit="${esc(c.id)}">${U.edit === c.id ? 'Close set-up' : 'Edit contract'}</button></div>
+      </div>
+      ${facts.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap">${facts.join('')}</div>` : ''}
+      ${c.note ? `<p class="note" style="margin:0">${esc(c.note)}</p>` : ''}
+      ${U.edit === c.id ? ctEditHTML(c) : ''}
+      <div class="table-wrap"><table>
+        <thead><tr><th>Claim date</th><th>Invoice</th><th>Status</th>${cats.map(k => `<th class="num">${esc(k)}</th>`).join('')}<th class="num">Claim total</th><th class="num">Credits</th><th class="num">Net claim</th></tr></thead>
+        <tbody>${body || `<tr><td colspan="${span}" class="muted">No Xero invoices with this reference in the period.</td></tr>`}</tbody>
+        <tfoot><tr><td colspan="3">Claimed to date</td>${cats.map(k => `<td class="num">${money(M.catTot[k])}</td>`).join('')}<td class="num">${money(M.claimed)}</td><td class="num">${M.credits ? '-' + money(M.credits) : ctDash}</td><td class="num">${money(M.net)}</td></tr>
+          ${M.claimed ? `<tr class="muted-row"><td colspan="3">Share of claims</td>${cats.map(k => `<td class="num">${pctTxt(M.catTot[k] / M.claimed, 0)}</td>`).join('')}<td class="num"></td><td class="num"></td><td class="num"></td></tr>` : ''}</tfoot>
+      </table></div>
+      ${manual.length ? `<p class="note" style="margin:0">Credits entered here against a claim: ${manual.map(k => `${esc(k.invoice)} ${money(+k.amount)}${k.label ? ' (' + esc(k.label) + ')' : ''} <button class="btn btn-small btn-quiet" data-ct-delcredit="${esc(c.id)}|${esc(k.id)}" title="Remove this credit">x</button>`).join(' · ')}</p>` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+        <label class="field" style="width:150px"><span>Credit date</span><input type="date" data-ct-cdate="${esc(c.id)}" value="${nzToday()}"></label>
+        <label class="field" style="width:190px"><span>Against claim</span><select data-ct-cinv="${esc(c.id)}"><option value="">No particular claim</option>${invOpts}</select></label>
+        <label class="field" style="flex:1 1 200px"><span>What the credit is for</span><input type="text" data-ct-clabel="${esc(c.id)}" placeholder="eg hours disputed, rate correction"></label>
+        <label class="field" style="width:130px"><span>Credit, excl GST</span><input type="number" step="0.01" min="0" data-ct-camt="${esc(c.id)}"></label>
+        <button class="btn btn-small" data-ct-addcredit="${esc(c.id)}">Add credit</button>
+      </div>
+      <p class="note" style="margin:0">Credit notes raised in Xero and applied to these invoices show in the Credits column by themselves. Use the boxes above for a credit that is agreed but not yet in Xero.</p>
+      <div class="table-wrap">${position}</div>
+    </div>`;
+  }
+  function ctEditHTML(c) {
+    const id = esc(c.id), names = Object.keys(state.settings.contacts || {});
+    if (c.contact && !names.includes(c.contact)) names.unshift(c.contact);
+    const f = (label, key, type, val, style = '', extra = '') => `<label class="field" style="${style}"><span>${label}</span><input type="${type}" data-ct-f="${id}|${key}" value="${esc(val ?? '')}" ${extra}></label>`;
+    return `<div class="callout" style="display:grid;gap:10px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+        ${f('Contract name', 'name', 'text', c.name, 'flex:2 1 260px')}
+        <label class="field" style="flex:1 1 200px"><span>Xero customer</span><select data-ct-f="${id}|contact">${names.map(n => `<option ${n === c.contact ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+        ${f('PO or reference on the invoices', 'refs', 'text', c.refs, 'flex:1 1 200px', 'placeholder="more than one: separate with commas"')}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+        <label class="field" style="width:190px"><span>Type</span><select data-ct-f="${id}|term"><option value="annual" ${c.term === 'annual' ? 'selected' : ''}>Value a year</option><option value="fixed" ${c.term !== 'annual' ? 'selected' : ''}>Fixed value</option></select></label>
+        ${f(c.term === 'annual' ? 'First contract year starts' : 'Starts', 'start', 'date', c.start, 'width:160px')}
+        ${c.term === 'annual' ? '' : f('Ends (optional)', 'end', 'date', c.end, 'width:160px')}
+        ${f(c.term === 'annual' ? 'Value a year, excl GST' : 'Contract value, excl GST', 'value', 'number', c.value, 'width:170px', 'step="0.01" min="0"')}
+        ${f('Hours allowed', 'hours', 'number', c.hours || '', 'width:120px', 'step="0.25" min="0"')}
+        ${f('Km allowed', 'km', 'number', c.km || '', 'width:110px', 'step="1" min="0"')}
+      </div>
+      ${f('Note', 'note', 'text', c.note, '')}
+      <div style="display:grid;gap:6px">
+        <span class="note">Variations and further approved offers (added to the value)</span>
+        ${(c.variations || []).map((v, k) => `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+          <label class="field" style="flex:1 1 260px"><span>Variation</span><input type="text" data-ct-v="${id}|${k}|label" value="${esc(v.label || '')}"></label>
+          <label class="field" style="width:150px"><span>Amount, excl GST</span><input type="number" step="0.01" data-ct-v="${id}|${k}|amount" value="${esc(v.amount ?? '')}"></label>
+          <button class="btn btn-small btn-quiet" data-ct-delvar="${id}|${k}">Remove</button></div>`).join('')}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between">
+          <button class="btn btn-small btn-quiet" data-ct-addvar="${id}">Add a variation</button>
+          <button class="btn btn-small btn-quiet" data-ct-del="${id}" style="color:var(--bad)">${U_DEL === c.id ? 'Click again to remove this contract' : 'Remove this contract'}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  let U_DEL = null;
+
+  function contractsHTML() {
+    const U = ctUI(), list = contractsList();
+    const head = `<div class="panel-head"><h2>Contract tracker</h2><span class="note">Claims to date against each contract value · from Xero sales invoices by PO or reference, excl GST</span></div>`;
+    const add = `<button class="btn btn-small btn-quiet" id="ctAdd">Add a contract</button>`;
+    if (U.data && U.from && ctEarliest() < U.from && !U.loading) { U.data = null; }   // a contract now starts earlier than what was fetched
+    if (!U.data && !U.loading && !U.error) { U.loading = true; setTimeout(loadContracts); }
+    if (!U.data) {
+      const e = U.error;
+      return `${head}${e ? `<div class="callout">Could not get the invoices from Xero: ${esc(e.message)} <button class="btn btn-small btn-quiet" id="ctRetry">Try again</button></div>` : '<p class="muted">Getting the invoices from Xero ...</p>'}`;
+    }
+    const models = list.map(c => ctModel(c, U.data, U.year[c.id]));
+    const tot = k => C.round2(models.reduce((a, m) => a + m[k], 0));
+    const rows = models.map(M => {
+      const c = M.c, over = M.remaining < 0, fill = M.used == null ? 0 : Math.max(0, Math.min(1, M.used));
+      return `<tr>
+        <td style="min-width:210px"><strong>${esc(c.name)}</strong><div class="note">${esc(c.refs || c.contact)} · ${M.P.annual ? 'year ' : ''}${ctPeriodTxt(M.P)}</div></td>
+        <td class="num">${money0(M.value)}${M.P.annual ? '<div class="note">a year</div>' : ''}</td>
+        <td class="num">${money0(M.claimed)}<div class="note">${M.rows.filter(r => r.kind === 'inv').length} claim${M.rows.filter(r => r.kind === 'inv').length === 1 ? '' : 's'}</div></td>
+        <td class="num">${M.credits ? '-' + money0(M.credits) : ctDash}</td>
+        <td class="num">${money0(M.net)}</td>
+        <td class="num">${M.wipTot ? money0(M.wipTot) : ctDash}</td>
+        <td class="num" style="${over ? 'color:var(--bad);font-weight:700' : ''}">${over ? '-' : ''}${money0(Math.abs(M.remaining))}</td>
+        <td style="min-width:150px"><div class="meter" title="${M.used == null ? '' : pctTxt(M.used, 0) + ' of the value used'}"><i style="width:${Math.round(fill * 100)}%;${over ? 'background:var(--bad)' : ''}"></i>${M.P.annual && M.elapsed != null ? `<b style="left:${Math.round(M.elapsed * 100)}%" title="${pctTxt(M.elapsed, 0)} of the contract year gone"></b>` : ''}</div>
+          <div class="note">${M.used == null ? 'No value set' : pctTxt(M.used, 0) + ' used'}${M.P.annual && M.elapsed != null ? ` · ${pctTxt(M.elapsed, 0)} of year gone` : ''}</div></td>
+        <td><button class="btn btn-small btn-quiet" data-ct-open="${esc(c.id)}">${U.open[c.id] ? 'Hide claims' : 'Show claims'}</button></td></tr>`;
+    }).join('');
+    const updated = new Date(U.data.fetchedAt).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' });
+    return `${head}
+      <div class="table-wrap"><table>
+        <thead><tr><th>Contract</th><th class="num">Value</th><th class="num">Claimed</th><th class="num">Credits</th><th class="num">Net claimed</th><th class="num">Not yet invoiced</th><th class="num">Remaining</th><th>Used</th><th></th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="9" class="muted">No contracts set up yet.</td></tr>'}</tbody>
+        ${models.length > 1 ? `<tfoot><tr><td>All contracts</td><td class="num">${money0(tot('value'))}</td><td class="num">${money0(tot('claimed'))}</td><td class="num">${tot('credits') ? '-' + money0(tot('credits')) : ctDash}</td><td class="num">${money0(tot('net'))}</td><td class="num">${tot('wipTot') ? money0(tot('wipTot')) : ctDash}</td><td class="num">${money0(tot('remaining'))}</td><td></td><td></td></tr></tfoot>` : ''}
+      </table></div>
+      ${models.filter(M => U.open[M.c.id]).map(ctDetailHTML).join('')}
+      ${U.data.creditError ? `<div class="callout">Credit notes could not be read from Xero (${esc(U.data.creditError)}), so the Credits column only shows credits applied to invoices and credits entered here.</div>` : ''}
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:10px">
+        <p class="note" style="margin:0">Remaining = value less net claims less timesheet work not yet on a Xero invoice. Draft invoices in Xero count as claims. The line on the bar of a yearly contract is how much of the year has gone. Updated from Xero at ${updated}.</p>${add}
+      </div>`;
+  }
+  function renderContracts(box) {
+    if (!box) return;
+    const U = ctUI(), y = window.scrollY;
+    // keep the cursor in the box being used: a change redraws the panel as the next box takes focus
+    const act = document.activeElement, keep = act && box.contains(act) ? ['ctF', 'ctV', 'ctCdate', 'ctCinv', 'ctClabel', 'ctCamt'].map(k => act.dataset[k] != null ? `[data-${k.replace(/[A-Z]/g, m => '-' + m.toLowerCase())}="${act.dataset[k]}"]` : '').find(Boolean) : null;
+    const draft = {}; $$('[data-ct-cdate],[data-ct-cinv],[data-ct-clabel],[data-ct-camt]', box).forEach(i => { const k = Object.keys(i.dataset)[0]; draft[k + '|' + i.dataset[k]] = i.value; });
+    box.innerHTML = contractsHTML();
+    $$('[data-ct-cdate],[data-ct-cinv],[data-ct-clabel],[data-ct-camt]', box).forEach(i => { const k = Object.keys(i.dataset)[0], v = draft[k + '|' + i.dataset[k]]; if (v != null && !box.dataset.clearDraft) i.value = v; });
+    delete box.dataset.clearDraft;
+    window.scrollTo({ top: y });
+    if (keep) { const n = $(keep, box); if (n) { n.focus(); if (n.select && n.type !== 'date') n.select(); } }
+    const again = () => renderContracts(box);
+    const find = id => contractsList().find(c => c.id === id);
+    const saved = () => { saveSettings(); setTimeout(again); };
+    if ($('#ctRetry', box)) $('#ctRetry', box).onclick = () => { U.error = null; again(); };
+    if ($('#ctAdd', box)) $('#ctAdd', box).onclick = () => {
+      const id = 'ct-' + Date.now().toString(36);
+      contractsList().push({ id, name: 'New contract', contact: Object.keys(state.settings.contacts || {})[0] || '', refs: '', term: 'fixed', start: nzToday(), end: '', value: 0, hours: 0, km: 0, variations: [], credits: [], note: '' });
+      U.open[id] = true; U.edit = id; saved();
+    };
+    $$('[data-ct-open]', box).forEach(b => b.onclick = () => { const id = b.dataset.ctOpen; U.open[id] = !U.open[id]; if (!U.open[id] && U.edit === id) U.edit = null; again(); });
+    $$('[data-ct-edit]', box).forEach(b => b.onclick = () => { U.edit = U.edit === b.dataset.ctEdit ? null : b.dataset.ctEdit; U_DEL = null; again(); });
+    $$('[data-ct-year]', box).forEach(s => s.onchange = () => { U.year[s.dataset.ctYear] = +s.value; again(); });
+    $$('[data-ct-f]', box).forEach(inp => inp.onchange = () => {
+      const [id, key] = inp.dataset.ctF.split('|'), c = find(id); if (!c) return;
+      c[key] = ['value', 'hours', 'km'].includes(key) ? (parseFloat(inp.value) || 0) : inp.value.trim();
+      if (key === 'term') { delete U.year[id]; if (c.term === 'annual') c.end = ''; }
+      saved();
+    });
+    $$('[data-ct-v]', box).forEach(inp => inp.onchange = () => {
+      const [id, k, key] = inp.dataset.ctV.split('|'), c = find(id); if (!c || !c.variations[+k]) return;
+      c.variations[+k][key] = key === 'amount' ? (parseFloat(inp.value) || 0) : inp.value.trim(); saved();
+    });
+    $$('[data-ct-addvar]', box).forEach(b => b.onclick = () => { const c = find(b.dataset.ctAddvar); if (!c) return; (c.variations = c.variations || []).push({ label: '', amount: 0 }); saved(); });
+    $$('[data-ct-delvar]', box).forEach(b => b.onclick = () => { const [id, k] = b.dataset.ctDelvar.split('|'), c = find(id); if (!c) return; c.variations.splice(+k, 1); saved(); });
+    $$('[data-ct-del]', box).forEach(b => b.onclick = () => {
+      const id = b.dataset.ctDel;
+      if (U_DEL !== id) { U_DEL = id; again(); return; }
+      state.settings.contracts = contractsList().filter(c => c.id !== id); U_DEL = null; U.edit = null; delete U.open[id]; saved(); toast('Contract removed');
+    });
+    $$('[data-ct-addcredit]', box).forEach(b => b.onclick = () => {
+      const id = b.dataset.ctAddcredit, c = find(id); if (!c) return;
+      const q = k => $(`[data-ct-${k}="${id}"]`, box), amount = C.round2(parseFloat(q('camt').value) || 0);
+      if (!(amount > 0)) { toast('Enter the credit amount, excl GST'); q('camt').focus(); return; }
+      (c.credits = c.credits || []).push({ id: 'cr-' + Date.now().toString(36), date: q('cdate').value || nzToday(), invoice: q('cinv').value, label: q('clabel').value.trim(), amount });
+      box.dataset.clearDraft = '1'; saved(); toast('Credit added');
+    });
+    $$('[data-ct-delcredit]', box).forEach(b => b.onclick = () => { const [id, cr] = b.dataset.ctDelcredit.split('|'), c = find(id); if (!c) return; c.credits = (c.credits || []).filter(k => k.id !== cr); saved(); toast('Credit removed'); });
+  }
+
   function reconnectHTML(msg, back = 'performance') {
     return `<div class="panel"><h2>Allow Xero reports</h2>
       <p>This page reads the profit and loss and balance sheet reports, which need one more permission in Xero. Reconnect once and tick the box to allow access when Xero asks. Draft invoicing keeps working as before.</p>
@@ -986,7 +1296,7 @@
   }
   function wirePerfHead(el) {
     $$('[data-pmode]', el).forEach(b => b.onclick = () => { state.perf.mode = b.dataset.pmode; state.perf.error = null; renderPerformance(el); });
-    $('#pRefresh', el).onclick = () => { delete state.perf.cache[perfAsAt(state.perf.mode)]; state.perf.payroll = { cache: {}, loading: false, error: null }; loadPerf(true); route(); };
+    $('#pRefresh', el).onclick = () => { delete state.perf.cache[perfAsAt(state.perf.mode)]; state.perf.payroll = { cache: {}, loading: false, error: null }; if (state.perf.ct) { state.perf.ct.data = null; state.perf.ct.error = null; } loadPerf(true); route(); };
   }
 
   // ======================================================================
