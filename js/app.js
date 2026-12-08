@@ -856,7 +856,59 @@
     </div>`;
   }
 
+  // ---------- Performance page: headings only, click a heading for the detail ----------
+  // Every panel on the page is shut to its heading. Which ones are open is remembered in this browser.
+  const perfFold = {
+    open: new Set(store.get('gs.perfOpen', [])),
+    key: p => { const h = p.querySelector(':scope > .panel-head h2'); return h ? h.textContent.trim().replace(/\s+/g, ' ') : ''; },
+    apply(view) {
+      for (const p of view.querySelectorAll('.panel')) {
+        const k = perfFold.key(p); if (!k) continue;
+        const shut = !perfFold.open.has(k);
+        if (p.classList.contains('pf') && p.classList.contains('pf-shut') === shut) continue;
+        p.classList.add('pf'); p.classList.toggle('pf-shut', shut);
+        const head = p.querySelector(':scope > .panel-head');
+        head.setAttribute('role', 'button'); head.setAttribute('tabindex', '0'); head.setAttribute('aria-expanded', String(!shut));
+        head.title = shut ? 'Click to show the detail' : 'Click to hide the detail';
+      }
+    },
+    toggle(p) {
+      const k = perfFold.key(p); if (!k) return;
+      if (perfFold.open.has(k)) perfFold.open.delete(k); else perfFold.open.add(k);
+      store.set('gs.perfOpen', [...perfFold.open]);
+      perfFold.apply($('#view-performance'));
+      // charts drawn while their panel was shut have no size yet
+      requestAnimationFrame(() => { [...Object.values(state.pcharts || {}), state.cfChart].forEach(c => { try { c && c.resize(); } catch { /* chart gone */ } }); });
+    },
+    setAll(openAll) {
+      const view = $('#view-performance');
+      perfFold.open = new Set(openAll ? [...view.querySelectorAll('.panel')].map(perfFold.key).filter(Boolean) : []);
+      store.set('gs.perfOpen', [...perfFold.open]);
+      perfFold.apply(view);
+      requestAnimationFrame(() => { [...Object.values(state.pcharts || {}), state.cfChart].forEach(c => { try { c && c.resize(); } catch { /* chart gone */ } }); });
+    },
+    init() {
+      const view = $('#view-performance'); if (!view || perfFold.ready) return; perfFold.ready = true;
+      const st = document.createElement('style');
+      st.textContent = `#view-performance .panel.pf > .panel-head{cursor:pointer;user-select:none}
+        #view-performance .panel.pf > .panel-head h2::before{content:"";display:inline-block;width:.45em;height:.45em;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);margin:0 .6em .18em .1em;opacity:.55;transition:transform .15s}
+        #view-performance .panel.pf.pf-shut > .panel-head h2::before{transform:rotate(-45deg);margin-bottom:.08em}
+        #view-performance .panel.pf.pf-shut > :not(.panel-head){display:none !important}
+        #view-performance .panel.pf.pf-shut > .panel-head{margin-bottom:0}
+        #view-performance .panel.pf > .panel-head:hover h2{color:var(--accent)}
+        #view-performance .panel.pf > .panel-head:focus-visible{outline:2px solid var(--accent);outline-offset:4px;border-radius:4px}
+        #view-performance .grid-2{align-items:start}`;
+      document.head.appendChild(st);
+      const hit = e => { const h = e.target.closest('.panel.pf > .panel-head'); return h && !e.target.closest('button,a,input,select,textarea,label') ? h.parentElement : null; };
+      view.addEventListener('click', e => { const p = hit(e); if (p) perfFold.toggle(p); });
+      view.addEventListener('keydown', e => { if (e.key !== 'Enter' && e.key !== ' ') return; const p = e.target.matches?.('.panel.pf > .panel-head') ? e.target.parentElement : null; if (p) { e.preventDefault(); perfFold.toggle(p); } });
+      // panels are redrawn piece by piece (cashflow, contracts, payroll), so re-apply whenever the page changes
+      new MutationObserver(() => perfFold.apply(view)).observe(view, { childList: true, subtree: true });
+    }
+  };
+
   function renderPerformance(el) {
+    perfFold.init();
     const P = state.perf;
     const asAt = perfAsAt(P.mode);
     if (P.cache[asAt]) P.data = P.cache[asAt];
@@ -873,6 +925,7 @@
             <button data-pmode="months" aria-pressed="${P.mode === 'months'}" title="Invoices are dated at month end, so completed months give the fairest comparison">To end of ${C.MONTHS[C.parseISO(perfAsAt('months')).getUTCMonth()]}</button>
             <button data-pmode="today" aria-pressed="${P.mode === 'today'}">To today</button>
           </div>
+          <button class="btn btn-quiet btn-small" id="pFoldAll" title="Open every section, or shut them all to their headings">${perfFold.open.size ? 'Headings only' : 'Open all'}</button>
           <button class="btn btn-quiet btn-small" id="pRefresh" ${P.loading ? 'disabled' : ''}>${P.loading ? 'Loading ...' : 'Refresh'}</button>
         </div>
       </div>`;
@@ -978,6 +1031,7 @@
     drawPerfCharts(M, X);
     renderCashflow($('#cfPanel', el));
     renderContracts($('#ctPanel', el));
+    perfFold.apply(el);
   }
   // ======================================================================
   // CONTRACT TRACKER (Performance page)
@@ -1296,6 +1350,7 @@
   }
   function wirePerfHead(el) {
     $$('[data-pmode]', el).forEach(b => b.onclick = () => { state.perf.mode = b.dataset.pmode; state.perf.error = null; renderPerformance(el); });
+    if ($('#pFoldAll', el)) $('#pFoldAll', el).onclick = e => { perfFold.setAll(!perfFold.open.size); e.currentTarget.textContent = perfFold.open.size ? 'Headings only' : 'Open all'; };
     $('#pRefresh', el).onclick = () => { delete state.perf.cache[perfAsAt(state.perf.mode)]; state.perf.payroll = { cache: {}, loading: false, error: null }; if (state.perf.ct) { state.perf.ct.data = null; state.perf.ct.error = null; } loadPerf(true); route(); };
   }
 
