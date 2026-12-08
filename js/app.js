@@ -988,10 +988,10 @@
   // ======================================================================
   const CT_SEED = [
     { id: 'ac-sf', name: 'AC SF: Sports Delivery Contract Support', contact: 'Auckland Council', refs: '6500136549', term: 'annual', start: '2026-07-01', end: '', value: 119400, hours: 780, km: 3000, variations: [], credits: [],
-      note: 'Offer of service: 780 hours at $150 (about 65 a month) plus 3,000 km at $0.80. Contract year taken as 1 July to 30 June.' },
-    { id: 'ac-tender', name: 'AC Tender: P27 Sports Field Tender Evaluation', contact: 'Auckland Council', refs: '6500168661', term: 'fixed', start: '2026-07-01', end: '', value: 8250, hours: 94.25, km: 0,
-      variations: [{ label: 'Offer of service, Oct to Dec 2026 (39.25 hours)', amount: 5887.5 }], credits: [],
-      note: 'Offer of service P27 price evaluation: 55 hours at $150, then the Oct to Dec 2026 offer. Add any other approved offer as a variation.' },
+      note: 'Offer of service: 780 hours at $150 (about 65 a month) plus 3,000 km at $0.80. Contract year taken as 1 July to 30 June. INV-0526 ($2,400, October tender evaluation) is to be credited here once it is paid under the AC Tender PO.' },
+    { id: 'ac-tender', name: 'AC Tender: P27 Sports Field Tender Evaluation', contact: 'Auckland Council', refs: '6500168661', term: 'fixed', start: '2026-07-01', end: '', value: 8250, hours: 95, km: 0,
+      variations: [{ label: 'Contract extension, Oct to Dec 2026 (being processed by Council)', amount: 6000 }], credits: [],
+      note: 'Offer of service P27 price evaluation: 55 hours at $150, then the $6,000 contract extension. INV-0526 (October, $2,400) was claimed on the AC SF PO and moves here once the extension is through.' },
     { id: 'ac-riverhead', name: 'AC Riverhead War Memorial: Sports Field Renewal', contact: 'Auckland Council', refs: '3000435011', term: 'fixed', start: '2026-09-01', end: '', value: 3436, hours: 0, km: 0,
       variations: [{ label: 'Variation: Oct to Nov visits, grow-in, soil testing, project report', amount: 2890 }], credits: [],
       note: 'From Fee Proposal.xlsx: September site visits and soil testing $3,436, variation $2,890. Soil testing ($349) is in both figures.' }
