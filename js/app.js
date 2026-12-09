@@ -1134,7 +1134,9 @@
       const by = {};
       const lines = i.lines && i.lines.length ? i.lines : [{ d: i.heading || '', q: 0, u: 0, a: i.subTotal }];
       for (const l of lines) {
-        const k = claimCategory(l.d);
+        let k = claimCategory(l.d);
+        // a plain "Consulting services - name (dates)" line takes its column from the invoice heading (eg a P27 heading)
+        if (k === 'Consulting services' && /^consulting services?\b/i.test(String(l.d || '').trim())) { const hk = claimCategory(i.heading); if (hk === 'P27' || hk === 'Manurewa LB') k = hk; }
         by[k] = C.round2((by[k] || 0) + l.a); cats[k] = C.round2((cats[k] || 0) + l.a);
         if (k === 'Vehicle') km += l.q || 0;
         else if (!ctNonTime.has(k) && l.u >= 40 && l.u <= 400) hours += l.q || 0;
