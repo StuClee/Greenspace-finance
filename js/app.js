@@ -1043,13 +1043,30 @@
   const CT_SEED = [
     { id: 'ac-sf', name: 'AC SF: Sports Delivery Contract Support', contact: 'Auckland Council', refs: '6500136549', term: 'annual', start: '2026-07-01', end: '', value: 119400, hours: 780, km: 3000, variations: [], credits: [],
       note: 'Offer of service: 780 hours at $150 (about 65 a month) plus 3,000 km at $0.80. Contract year taken as 1 July to 30 June. INV-0526 ($2,400, October tender evaluation) is to be credited here once it is paid under the AC Tender PO.' },
-    { id: 'ac-tender', name: 'AC Tender: P27 Sports Field Tender Evaluation', contact: 'Auckland Council', refs: '6500168661', term: 'fixed', start: '2026-07-01', end: '', value: 8250, hours: 95, km: 0,
-      variations: [{ label: 'Contract extension, Oct to Dec 2026 (being processed by Council)', amount: 6000 }], credits: [],
-      note: 'Offer of service P27 price evaluation: 55 hours at $150, then the $6,000 contract extension. INV-0526 (October, $2,400) was claimed on the AC SF PO and moves here once the extension is through.' },
+    { id: 'ac-tender', name: 'AC Tender: P27 Sports Field Tender Evaluation', contact: 'Auckland Council', refs: '6500168661', term: 'fixed', start: '2026-07-01', end: '', value: 8250, hours: 162, km: 0,
+      variations: [{ label: 'Variation 1, signed 24 Sep 2026 (August, September and October hours)', amount: 10087.5 }, { label: 'Contract extension, Oct to Dec 2026 (being processed by Council)', amount: 6000 }], credits: [],
+      note: 'Contract AC898988: maximum fee $8,250 (55 hours at $150), Variation 1 $10,087.50, then the $6,000 extension still with Council. The November invoice cannot be paid until the extension is through. INV-0526 (October, $2,400) was claimed on the AC SF PO and moves here once the extension is through.' },
     { id: 'ac-riverhead', name: 'AC Riverhead War Memorial: Sports Field Renewal', contact: 'Auckland Council', refs: '3000435011', term: 'fixed', start: '2026-09-01', end: '', value: 3436, hours: 0, km: 0,
       variations: [{ label: 'Variation: Oct to Nov visits, grow-in, soil testing, project report', amount: 2890 }], credits: [],
-      note: 'From Fee Proposal.xlsx: September site visits and soil testing $3,436, variation $2,890. Soil testing ($349) is in both figures.' }
+      note: 'From Fee Proposal.xlsx: September site visits and soil testing $3,436, variation $2,890. Soil testing ($349) is in both figures.' },
+    { id: 'tau-stadiums', name: 'TAU Stadiums: Contract Specification Review and Redevelopment', contact: 'Tātaki Auckland Unlimited', refs: '6500170479', term: 'fixed', start: '2026-10-05', end: '', value: 15000, hours: 102, km: 500, variations: [], credits: [],
+      note: 'Signed agreement of 5 October 2026, maximum fixed fee $15,000: 62 hours at $150, 40 subcontractor hours at $120, data collection report $500 and 500 km at $0.80. Completion date 4 December 2026, extendable by agreement.' }
   ];
+  const CT_REV = 2;
+  // Bring contracts saved by an earlier version up to date, once (9 Dec 2026: tender Variation 1, Tātaki contract)
+  function ctUpgrade(list) {
+    const seed = id => clone(CT_SEED.find(c => c.id === id));
+    const has = ref => list.find(c => String(c.refs || '').split(/[,;]/).map(normRef).includes(ref));
+    const t = list.find(c => c.id === 'ac-tender') || has('6500168661');
+    if (t) {
+      const S = seed('ac-tender');
+      t.variations = t.variations || [];
+      if (!t.variations.some(v => Math.abs((+v.amount || 0) - 10087.5) < 0.005 || /variation 1\b/i.test(v.label || ''))) t.variations.unshift(S.variations[0]);
+      if ((+t.hours || 0) === 95) t.hours = S.hours;
+      if (!t.note || /^Offer of service P27 price evaluation/.test(t.note)) t.note = S.note;
+    }
+    if (!has('6500170479') && !list.some(c => c.id === 'tau-stadiums')) list.push(seed('tau-stadiums'));
+  }
   const CT_CATS = ['Site visits', 'Admin and meetings', 'Technical support', 'P27', 'Manurewa LB', 'Consulting services', 'Reports', 'Soil testing', 'Vehicle', 'Parking and tolls', 'Disbursements'];
   // Which column an invoice line belongs in, from its wording
   function claimCategory(desc) {
@@ -1068,8 +1085,10 @@
   }
   const ctNonTime = new Set(['Vehicle', 'Parking and tolls', 'Soil testing', 'Disbursements']);
   function contractsList() {
-    if (!Array.isArray(state.settings.contracts)) state.settings.contracts = clone(CT_SEED);
-    return state.settings.contracts;
+    const S = state.settings;
+    if (!Array.isArray(S.contracts)) { S.contracts = clone(CT_SEED); S.contractsRev = CT_REV; }
+    else if ((+S.contractsRev || 1) < CT_REV) { ctUpgrade(S.contracts); S.contractsRev = CT_REV; }
+    return S.contracts;
   }
   const ctUI = () => (state.perf.ct = state.perf.ct || { open: {}, edit: null, year: {}, data: null, loading: false, error: null, from: null });
   const ctRefs = c => String(c.refs || '').split(/[,;]/).map(normRef).filter(Boolean);
