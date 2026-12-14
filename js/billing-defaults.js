@@ -33,7 +33,7 @@ window.GS_BILLING_DEFAULTS = {
     'Arborlab|Ecological Road Corridor AC': { contact: 'Arborlab Consultancy Services Limited', reference: 'Wildlands', header: 'Wildlands Ecological - Road Corridor', due: '20th' },
     'Arborlab|Enhanced Pruning AC': { contact: 'Arborlab Consultancy Services Limited', reference: 'Vector', header: 'Vector', due: '20th', check: true },
     'AC|*': { contact: 'Auckland Council', reference: '', header: '', due: '20th' },
-    'QLDC|Sports': { contact: 'Queenstown Lakes District Council', reference: '', header: 'Wanaka Showgrounds Renewal', due: '20th' },
+    'QLDC|Sports': { contact: 'Queenstown Lakes District Council', reference: 'PO 71111', header: 'Wanaka Showgrounds Renewal', due: '20th' },
     'QLDC|*': { contact: 'Queenstown Lakes District Council', reference: '', header: '', due: '20th' },
     'HDC|*': { contact: 'Hastings District Council', reference: '', header: '', due: '20th' },
     'Arborlab|*': { contact: 'Arborlab Consultancy Services Limited', reference: '', header: '', due: '20th' },
