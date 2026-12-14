@@ -174,7 +174,7 @@
     const defP = clone(window.GS_BILLING_DEFAULTS.projects), savedP = (c.settings && c.settings.projects) || {};
     s.projects = {};
     for (const k of new Set([...Object.keys(defP), ...Object.keys(savedP)])) s.projects[k] = Object.assign({}, defP[k] || {}, savedP[k] || {});
-    s.contacts = Object.assign(clone(window.GS_BILLING_DEFAULTS.contacts), (c.settings && c.settings.contacts) || {});
+    /* billingRev 1: QLDC Wanaka PO 71111 */ if ((+s.billingRev || 0) < 1) { const q = s.projects['QLDC|Sports']; if (q && !q.reference) q.reference = 'PO 71111'; s.billingRev = 1; } s.contacts = Object.assign(clone(window.GS_BILLING_DEFAULTS.contacts), (c.settings && c.settings.contacts) || {});
     s.invoiced = (c.settings && c.settings.invoiced) || [];
     s.tiers = Object.assign({ A: 0.2, B: 0.15, C: 0.1, D: 0.05 }, (c.settings && c.settings.tiers) || {});
     return { projects: c.projects && c.projects.length ? c.projects : d.projects, targets: c.targets || d.targets, mileageRate: c.mileageRate || d.mileageRate, landMileageRate: c.landMileageRate ?? d.landMileageRate, materials: c.materials || [], otherItems: c.otherItems || [], archivedMaterials: c.archivedMaterials || [], settings: s };
