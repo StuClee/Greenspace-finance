@@ -177,7 +177,17 @@
     /* billingRev 1: QLDC Wanaka PO 71111 */ if ((+s.billingRev || 0) < 1) { const q = s.projects['QLDC|Sports']; if (q && !q.reference) q.reference = 'PO 71111'; s.billingRev = 1; } s.contacts = Object.assign(clone(window.GS_BILLING_DEFAULTS.contacts), (c.settings && c.settings.contacts) || {});
     s.invoiced = (c.settings && c.settings.invoiced) || [];
     s.tiers = Object.assign({ A: 0.2, B: 0.15, C: 0.1, D: 0.05 }, (c.settings && c.settings.tiers) || {});
-    return { projects: c.projects && c.projects.length ? c.projects : d.projects, targets: c.targets || d.targets, mileageRate: c.mileageRate || d.mileageRate, landMileageRate: c.landMileageRate ?? d.landMileageRate, materials: c.materials || [], otherItems: c.otherItems || [], archivedMaterials: c.archivedMaterials || [], settings: s };
+    const projects = c.projects && c.projects.length ? c.projects : d.projects;
+    /* billingRev 2: P Delmont invoiced by site (Dec 2026) - one landscaping project per address, reference = the address */
+    if ((+s.billingRev || 0) < 2) {
+      const pd = s.projects['P Delmont|*'] || {};
+      for (const site of ['54 Kitchener Rd', '2A Holiday Rd', '4 Cecil Rd', 'Flat 38 Kitchener Rd']) {
+        if (!projects.some(p => p.client === 'P Delmont' && p.project === site)) projects.push({ client: 'P Delmont', project: site, rate: 100 });
+        if (!s.projects['P Delmont|' + site]) s.projects['P Delmont|' + site] = { contact: pd.contact || 'Peter Delmont', reference: site, header: '', due: pd.due || '3', schedule: 'land' };
+      }
+      s.billingRev = 2;
+    }
+    return { projects, targets: c.targets || d.targets, mileageRate: c.mileageRate || d.mileageRate, landMileageRate: c.landMileageRate ?? d.landMileageRate, materials: c.materials || [], otherItems: c.otherItems || [], archivedMaterials: c.archivedMaterials || [], settings: s };
   }
 
   const state = {
@@ -203,8 +213,10 @@
     r.kmRate = rate; r.kmAmt = C.round2(r.kms * rate);
     return r;
   }
+  // Landscaping projects other than "Landscaping" (e.g. one per site) count as Landscaping on the dashboard
+  function landCategory(r) { if (r.client && r.category !== 'Landscaping' && r.project !== 'Landscaping' && billingFor(r.client, r.project).schedule === 'land') r.category = 'Landscaping'; return r; }
   function setRows(rows) {
-    rows.forEach(landKm);
+    rows.forEach(r => landKm(landCategory(r)));
     state.dayBase = {};
     for (const r of rows) (state.dayBase[r.date] = state.dayBase[r.date] || []).push(clone(r));
     state.data = { rows: rows.slice().sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time)), targets: effectiveTargets(), projects: state.config.projects, mileageRate: state.config.mileageRate, fromDate: state.settings.fromDate };
@@ -2612,7 +2624,7 @@
     for (const r of state.data.rows) if (r.client === client && r.date >= start && r.date <= end) m.set(r.project, (m.get(r.project) || 0) + r.amount + r.kmAmt);
     const list = [...m.entries()].sort((a, b) => b[1] - a[1]).map(x => x[0]);
     if (list.length < 2) return [];
-    const key = p => { const b = billingFor(client, p); return (b.contact || client) + '|' + (b.reference || ''); };
+    const key = p => { const b = billingFor(client, p); return (b.contact || client) + '|' + refFor(client, p); };
     const k0 = key(list[0]);
     const group = list.filter(p => key(p) === k0);
     return group.length === list.length ? [] : group;
@@ -2633,17 +2645,43 @@
   const tripKey = d => state.inv.client + '|' + d.project + '|' + d.date;
   function tripFor(d) { const t = (state.settings.trips || {})[tripKey(d)]; return t !== undefined ? t : d.kmNotes.join('; '); }
   // ----- landscaping materials on invoices -----
+  // Sites (projects) this invoice covers, for materials tagged to a site: the ticked projects,
+  // else every project with time or km in the period; null = no work in the period, so every site.
+  function invSites() {
+    const inv = state.inv;
+    if (inv.projects && inv.projects.length) return inv.projects;
+    const ps = [...new Set((inv.days || []).filter(d => d.hours || d.kms).map(d => d.project))];
+    return ps.length ? ps : null;
+  }
   function invMats() {
     const inv = state.inv; if (!inv || !inv.land) return [];
     const num = (inv.meta && inv.meta.number) || '';
-    return (state.config.materials || []).filter(m => m.client === inv.client && m.date >= C.monthStart(C.monthKey(inv.start)) && m.date <= inv.end && (!m.invoice || m.invoice === num))
+    const sites = invSites();
+    return (state.config.materials || []).filter(m => m.client === inv.client && m.date >= C.monthStart(C.monthKey(inv.start)) && m.date <= inv.end && (!m.invoice || m.invoice === num)
+      && (!m.project || !sites || sites.includes(m.project)))
       .sort((a, b) => (a.date + a.item).localeCompare(b.date + b.item));
   }
   function includedMats() { const off = state.inv.matOff || {}; return invMats().filter(m => !off[m.id]); }
   const matSum = list => C.round2(list.reduce((a, m) => a + C.matCalc(m).total, 0));
-  function ensureMatLine() {
-    const inv = state.inv;
-    if (inv.land && includedMats().length && !inv.lines.some(l => l.kind === 'mat')) inv.lines.unshift({ id: Math.max(0, ...inv.lines.map(l => l.id)) + 1, kind: 'mat', project: '', description: 'Plants & Landscaping Materials as per schedule emailed' });
+  // Materials go on the invoice line by line: one line per included item, at the top.
+  // A description edited on the draft invoice is kept; otherwise it follows the item.
+  function syncMatLines() {
+    const inv = state.inv; if (!inv || !inv.lines) return;
+    const inc = inv.land ? includedMats() : [];
+    const old = new Map(inv.lines.filter(l => l.kind === 'mat' && l.itemId).map(l => [l.itemId, l]));
+    let nid = Math.max(0, ...inv.lines.map(l => l.id)) + 1;
+    const first = inv.lines.findIndex(l => l.kind === 'mat');
+    inv.lines = inv.lines.filter(l => l.kind !== 'mat');
+    if (!inc.length) return;
+    const ml = inc.map(m => { const l = old.get(m.id) || { id: nid++, kind: 'mat', itemId: m.id, project: m.project || '', auto: true }; if (l.auto !== false) l.description = C.matLine(m).description; return l; });
+    inv.lines.splice(first >= 0 ? Math.min(first, inv.lines.length) : 0, 0, ...ml);
+  }
+  function ensureMatLine() { syncMatLines(); }
+  // Reference for a project: its own billing set-up, else (landscaping site under a client-wide set-up) the site name
+  function refFor(client, p) {
+    const own = state.settings.projects[client + '|' + p], b = billingFor(client, p);
+    if (!own && b.schedule === 'land' && p && p !== 'Landscaping' && p !== '*') return p;
+    return b.reference || '';
   }
   // ----- Other: non-labour project items (lab tests, hire, printing ...), stored in config.otherItems -----
   // { id, client, project, date, description, qty, unit, invoice }
@@ -2743,8 +2781,10 @@
       if (l.kind === 'time') { const own = inv.lines.filter(t => t.kind === 'time').length > 1 ? inv.days.filter(d => d.hours && (inv.assign[d.key] === l.id || (!inv.assign[d.key] && d.project === l.project))) : inv.days; l.description = C.landLabourText(own); }
       if (l.kind === 'vehicle') l.description = C.landVehicleText(inv.days);
     });
+    syncMatLines();
     syncOtherLines();
-    return C.computeLines(inv.lines, inv.days, inv.assign, allocFor, { matTotal: inv.land ? matSum(includedMats()) : 0, others: Object.fromEntries(includedOthers().map(o => [o.id, o])) });
+    const mats = inv.land ? includedMats() : [];
+    return C.computeLines(inv.lines, inv.days, inv.assign, allocFor, { matTotal: matSum(mats), mats: Object.fromEntries(mats.map(m => [m.id, m])), others: Object.fromEntries(includedOthers().map(o => [o.id, o])) });
   }
 
   // Name shown for a project on schedules: its invoice heading from Setup (without {month}), else the timesheet code
@@ -2802,7 +2842,7 @@
     if (resetMeta || !inv.meta) {
       const projs = [...new Set(inv.days.map(x => x.project))];
       const b = bill(projs[0] || '*');
-      const refs = [...new Set(projs.map(p => bill(p).reference).filter(Boolean))];
+      const refs = [...new Set(projs.map(p => refFor(inv.client, p)).filter(Boolean))];
       const contactName = b.contact || inv.client;
       inv.meta = {
         contactName, contactId: state.settings.contacts[contactName] || '',
@@ -3166,7 +3206,7 @@ ${inv.sf ? sfTableHTML(workDays) : (inv.land && !workDays.length) ? '' : `${inv.
     $$('[data-rate]', el).forEach(t => t.onchange = () => { const l = inv.lines[+t.dataset.rate]; const v = parseFloat(t.value); l.manualRate = isFinite(v) && v > 0 ? v : null; rerender(); });
     $$('[data-qty]', el).forEach(t => t.onchange = () => { inv.lines[+t.dataset.qty].quantity0 = t.value; rerender(); });
     $$('[data-unit]', el).forEach(t => t.onchange = () => { inv.lines[+t.dataset.unit].unitAmount0 = t.value; rerender(); });
-    $$('[data-del]', el).forEach(b => b.onclick = () => { const i = +b.dataset.del; const l = inv.lines[i]; if (l.kind === 'other') inv.otherOff[l.itemId] = true; if (l.otherHead) inv.otherHeadOff = true; if (l.kind === 'vehicle') { setNoVehicle(true); rerender(); return; } inv.lines.splice(i, 1); for (const k in inv.assign) if (inv.assign[k] === l.id) delete inv.assign[k]; rerender(); });
+    $$('[data-del]', el).forEach(b => b.onclick = () => { const i = +b.dataset.del; const l = inv.lines[i]; if (l.kind === 'other') inv.otherOff[l.itemId] = true; if (l.kind === 'mat' && l.itemId) { inv.matOff[l.itemId] = true; rerender(); return; } if (l.otherHead) inv.otherHeadOff = true; if (l.kind === 'vehicle') { setNoVehicle(true); rerender(); return; } inv.lines.splice(i, 1); for (const k in inv.assign) if (inv.assign[k] === l.id) delete inv.assign[k]; rerender(); });
     $$('[data-add]', el).forEach(b => b.onclick = () => {
       const id = Math.max(0, ...inv.lines.map(l => l.id)) + 1; const kind = b.dataset.add;
       const first = workDays[0], last = workDays[workDays.length - 1];
@@ -3634,11 +3674,15 @@ ${inv.sf ? sfTableHTML(workDays) : (inv.land && !workDays.length) ? '' : `${inv.
     const tierOpts = v => { const opts = [['A', tiers.A], ['B', tiers.B], ['C', tiers.C], ['D', tiers.D], ['0', 0]]; const known = opts.some(([, x]) => Math.abs(x - v) < 1e-9);
       return opts.map(([k, x]) => `<option value="${x}" ${Math.abs(x - v) < 1e-9 ? 'selected' : ''}>${k === '0' ? 'No margin' : 'Tier ' + k} (${Math.round(x * 100)}%)</option>`).join('') + (known ? '' : `<option value="${v}" selected>Other (${Math.round(v * 1000) / 10}%)</option>`) + '<option value="custom">Other ...</option>'; };
     const T = { cost: 0, sell: 0, margin: 0, incl: 0 };
+    // Sites: a client with more than one project (e.g. one per address) can tag each item to a site
+    const sites = projectsFor(state.matClient);
+    const showSite = sites.length > 1 || list.some(m => m.project);
+    const siteSel = m => `<td><select data-mf="project" aria-label="Site" style="min-width:11em"><option value="" ${m.project ? '' : 'selected'}>Any site</option>${[...new Set([...sites, m.project].filter(Boolean))].map(p => `<option ${p === m.project ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select></td>`;
     const rowsH = list.map(m => { const c = C.matCalc(m); T.cost += c.costTotal; T.sell += c.total; T.margin += c.marginTotal; T.incl += c.totalIncl;
       return `<tr data-mid="${esc(m.id)}">
         <td><button class="btn btn-danger btn-small mat-del" data-mdel="${esc(m.id)}" aria-label="Delete ${esc(m.item)}" title="Delete this line">Delete</button></td>
         <td><input type="month" data-mf="date" value="${esc(m.date.slice(0, 7))}" aria-label="Month"></td>
-        <td><input type="text" data-mf="item" value="${esc(m.item)}" aria-label="Item"></td>
+        <td><input type="text" data-mf="item" value="${esc(m.item)}" aria-label="Item"></td>${showSite ? siteSel(m) : ''}
         <td><input type="text" data-mf="supplier" value="${esc(m.supplier)}" list="supplierList" aria-label="Supplier"></td>
         <td><input type="text" data-mf="unit" value="${esc(m.unit)}" aria-label="Unit" style="width:5em"></td>
         <td><input type="number" step="any" data-mf="qty" value="${m.qty}" aria-label="Quantity" style="width:5.5em;text-align:right"></td>
@@ -3669,10 +3713,11 @@ ${inv.sf ? sfTableHTML(workDays) : (inv.land && !workDays.length) ? '' : `${inv.
           <label class="field"><span>Already billed? Items up to</span><input type="month" id="mBulkTo" value="${esc(list.filter(m => !m.invoice).map(m => m.date.slice(0, 7)).sort().slice(-1)[0] || '')}"></label>
           <label class="field"><span>Invoice number</span><input type="text" id="mBulkNo" placeholder="e.g. INV-0520" style="width:9em"></label>
           <button class="btn btn-small btn-quiet" type="submit">Mark as invoiced</button></form>` : ''}
+        ${showSite ? `<p class="note">Pick the site for each item so it goes on that site's invoice. Items left on "Any site" go on any invoice for ${esc(state.matClient)}.</p>` : ''}
         <div class="table-wrap"><table class="setup-table mat-table">
-          <thead><tr><th></th><th>Month</th><th>Item</th><th>Supplier</th><th>Unit</th><th class="num">Qty</th><th class="num">Cost $ (unit)</th><th>Margin</th><th class="num">Unit price</th><th class="num">Total excl GST</th><th class="num">Margin $</th><th>Invoice</th></tr></thead>
-          <tbody>${rowsH || `<tr><td colspan="12" class="muted">No ${show === 'open' ? 'uninvoiced ' : ''}materials for ${esc(state.matClient)}. Use Add item, or bring them in from the workbook below.</td></tr>`}</tbody>
-          <tfoot><tr><td></td><td colspan="7">Total</td><td class="num">${money(T.sell)}</td><td class="num">${money(T.margin)}</td><td></td></tr></tfoot>
+          <thead><tr><th></th><th>Month</th><th>Item</th>${showSite ? '<th>Site</th>' : ''}<th>Supplier</th><th>Unit</th><th class="num">Qty</th><th class="num">Cost $ (unit)</th><th>Margin</th><th class="num">Unit price</th><th class="num">Total excl GST</th><th class="num">Margin $</th><th>Invoice</th></tr></thead>
+          <tbody>${rowsH || `<tr><td colspan="${showSite ? 13 : 12}" class="muted">No ${show === 'open' ? 'uninvoiced ' : ''}materials for ${esc(state.matClient)}. Use Add item, or bring them in from the workbook below.</td></tr>`}</tbody>
+          <tfoot><tr><td></td><td colspan="${showSite ? 8 : 7}">Total</td><td class="num">${money(T.sell)}</td><td class="num">${money(T.margin)}</td><td></td></tr></tfoot>
         </table></div>
         <datalist id="supplierList">${suppliers.map(x => `<option value="${esc(x)}">`).join('')}</datalist>
       </div>

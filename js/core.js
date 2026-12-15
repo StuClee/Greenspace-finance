@@ -294,6 +294,15 @@
     const total = round2(qty * cost * (1 + margin)), costTotal = round2(qty * cost);
     return { unitPrice, total, costTotal, marginTotal: round2(total - costTotal), gst: round2(total * 0.15), totalIncl: round2(total * 1.15) };
   }
+  // One invoice line for one material: its quantity at the unit price when that adds up to the
+  // item total exactly, otherwise 1 at the total with the quantity in the description ("(x5)").
+  function matLine(m) {
+    const c = matCalc(m), q = num(m.qty);
+    const whole = q > 0 && Number.isInteger(q) && round2(q * c.unitPrice) === c.total;
+    const name = String(m.item || 'Materials').replace(/\s+/g, ' ').trim();
+    return whole ? { quantity: q, unitAmount: c.unitPrice, amount: c.total, description: name }
+      : { quantity: 1, unitAmount: c.total, amount: c.total, description: q && q !== 1 ? `${name} (x${q})` : name };
+  }
   // Read every client tab that has an ITEM / Supplier / Quantity header row.
   function parseMaterials(sheets, opts = {}) {
     const year = opts.year || 2026;
@@ -323,11 +332,12 @@
     const dates = [...new Set(days.filter(d => d.kms).map(d => d.date))].sort();
     return `Vehicle (${dates.map(x => rangeText(x, x)).join(', ')})`;
   }
-  // Landscaping invoice: labour and vehicle each as one line, quantity 1 at the total cost
+  // Landscaping invoice: labour and vehicle each as one line, quantity 1 at the total cost.
+  // Materials go line by line (one per item); the app adds those lines (syncMatLines).
   function landLines(days, mats, opts = {}) {
     const work = days.filter(d => d.hours), kd = days.filter(d => d.kms);
     let id = 1; const lines = [];
-    if (mats.length) lines.push({ id: id++, kind: 'mat', project: '', description: opts.matText || 'Plants & Landscaping Materials as per schedule emailed' });
+    if (mats.length && opts.matText) lines.push({ id: id++, kind: 'mat', project: '', description: opts.matText });
     if (work.length) lines.push({ id: id++, kind: 'time', lump: true, auto: true, project: work[0].project, description: landLabourText(work) });
     if (kd.length) lines.push({ id: id++, kind: 'vehicle', lump: true, auto: true, project: '', description: landVehicleText(kd) });
     return lines;
@@ -362,7 +372,12 @@
       l.unitAmount = l.manualRate || (q ? round2(amt / q) : (days.find(d => d.rate)?.rate || 0));
       l.amount = round2(q * l.unitAmount);
     }
-    for (const l of out.filter(l => l.kind === 'mat')) { l.quantity = 1; l.unitAmount = round2(ctx.matTotal || 0); l.amount = l.unitAmount; }
+    for (const l of out.filter(l => l.kind === 'mat')) {
+      const it = l.itemId && (ctx.mats || {})[l.itemId];
+      if (it) { const ml = matLine(it); l.quantity = ml.quantity; l.unitAmount = ml.unitAmount; l.amount = ml.amount; }
+      else if (l.itemId) { l.quantity = 0; l.unitAmount = 0; l.amount = 0; }
+      else { l.quantity = 1; l.unitAmount = round2(ctx.matTotal || 0); l.amount = l.unitAmount; }
+    }
     const veh = out.find(l => l.kind === 'vehicle');
     if (veh) {
       const kms = days.reduce((s, d) => s + d.kms, 0), amt = days.reduce((s, d) => s + d.kmAmt, 0);
@@ -483,7 +498,7 @@
     return [...new Set(data.rows.map(r => monthKey(r.date)))].sort();
   }
 
-  function api() { return { dayTarget, defaultWeight, holidaysIn, NZ_HOLIDAYS, weekdaysIn, matCalc, parseMaterials, landLines, landLabourText, landVehicleText, SF_CATS, suggestAlloc, allocTotal, sfDescriptions, sfLines, rowsToEntries, makeEntry, rateFor, toMin, uid, timeAdd, pad, iso, parseISO, addDays, monthKey, monthStart, monthEnd, addMonths, weekday, monthLabel, fmtDateNZ, fmtDateLong, rangeText, round2, MONTHS, DAYS, parseWorkbook, categorise, dayBlocks, invoiceDays, defaultLines, computeLines, dueDateFor, xeroPayload, xeroCSV, monthStats, monthsInData, uniqueJoin }; }
+  function api() { return { dayTarget, defaultWeight, holidaysIn, NZ_HOLIDAYS, weekdaysIn, matCalc, matLine, parseMaterials, landLines, landLabourText, landVehicleText, SF_CATS, suggestAlloc, allocTotal, sfDescriptions, sfLines, rowsToEntries, makeEntry, rateFor, toMin, uid, timeAdd, pad, iso, parseISO, addDays, monthKey, monthStart, monthEnd, addMonths, weekday, monthLabel, fmtDateNZ, fmtDateLong, rangeText, round2, MONTHS, DAYS, parseWorkbook, categorise, dayBlocks, invoiceDays, defaultLines, computeLines, dueDateFor, xeroPayload, xeroCSV, monthStats, monthsInData, uniqueJoin }; }
   if (typeof module !== 'undefined' && module.exports) module.exports = api();
   else root.GSCore = api();
 })(typeof window !== 'undefined' ? window : globalThis);
