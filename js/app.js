@@ -372,7 +372,8 @@
     }
     return out;
   }
-  const planTotal = plan => Object.values(plan || {}).reduce((a, b) => a + (+b || 0), 0);
+  // rounded so split days (eg 0.1 + 0.2) do not leave a long decimal tail
+  const planTotal = plan => Math.round(Object.values(plan || {}).reduce((a, b) => a + (+b || 0), 0) * 100) / 100;
   const dayTargetFor = d => C.dayTarget(state.data.targets[C.monthKey(d)], d);
   function monthTargetPerDay(mk) {
     const t = state.data.targets[mk];
@@ -433,7 +434,7 @@
         <div class="kpi">
           <span class="label">Hours worked</span>
           <span class="value">${hrs(s.hours)}</span>
-          <span class="sub">${s.daysWorked} days worked of ${s.targetDays} target · ${hrs(billableHrs)} billable</span>
+          <span class="sub">${s.daysWorked} days worked of ${hrs(s.targetDays)} target · ${hrs(billableHrs)} billable</span>
         </div>
         <div class="kpi">
           <span class="label">${isCurrent ? 'Projected month end' : 'Mileage recovered'}</span>
